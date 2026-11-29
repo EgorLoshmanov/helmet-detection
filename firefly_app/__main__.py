@@ -1,14 +1,30 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
 import signal
+import sys
 import threading
 
-from .config import load_config, save_config
+from .config import Config, load_config, save_config
 from .inference import FP16_SHA256
 from .monitor import Monitor
 from .web import make_server
+
+
+def load_startup_config(local: Path, fallback: Path) -> Config:
+    try:
+        return load_config(local)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError) as exc:
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        backup = local.with_name(f"{local.name}.broken-{timestamp}")
+        print(f"Warning: could not load {local}: {exc}. Moving it to {backup} and using {fallback}.",
+              file=sys.stderr)
+        local.replace(backup)
+    return load_config(fallback)
 
 
 def main() -> int:
@@ -21,6 +37,9 @@ def main() -> int:
     parser.add_argument("--data-dir", type=Path, default=Path("runtime"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--allowed-host", action="append", default=[], metavar="NAME",
+                        help="Extra host name the panel answers to, e.g. firefly.local; "
+                             "IP addresses and localhost are always accepted (repeatable)")
     parser.add_argument("--led", type=Path, help="Writable sysfs brightness path (optional)")
     parser.add_argument("--uart", help="Optional ESP32 UART device, 115200 baud; requires pyserial")
     parser.add_argument("--max-sound-seconds", type=float, default=10)
@@ -33,12 +52,12 @@ def main() -> int:
         parser.error("--expected-sha256 must be 64 lowercase hex characters")
     # Browser changes persist locally, leaving the checked-in example untouched.
     local_config = args.data_dir / "settings.json"
-    config = load_config(local_config if local_config.exists() else args.config)
+    config = load_startup_config(local_config, args.config)
     save_config(local_config, config)
     monitor = Monitor(config, local_config, args.source, args.model, args.expected_sha256,
                       args.data_dir, args.demo, args.led, args.uart, args.max_sound_seconds)
     try:
-        server = make_server(monitor, args.host, args.port)
+        server = make_server(monitor, args.host, args.port, tuple(args.allowed_host))
     except Exception:
         monitor.journal.close()
         raise

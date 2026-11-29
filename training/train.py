@@ -29,6 +29,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run one epoch on 5%% of train data without publishing model weights.",
     )
+    parser.add_argument(
+        "--publish-shared",
+        action="store_true",
+        help="Also replace the shared models/helmet_detector_{best,last}.pt files after a full run.",
+    )
     return parser.parse_args()
 
 
@@ -95,8 +100,11 @@ def main() -> int:
     if not args.smoke:
         models_dir = Path("models")
         models_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(save_dir / "weights" / "best.pt", models_dir / "helmet_detector_best.pt")
-        shutil.copy2(save_dir / "weights" / "last.pt", models_dir / "helmet_detector_last.pt")
+        for kind in ("best", "last"):
+            weights = save_dir / "weights" / f"{kind}.pt"
+            shutil.copy2(weights, models_dir / f"helmet_detector_{save_dir.name}_{kind}.pt")
+            if args.publish_shared:
+                shutil.copy2(weights, models_dir / f"helmet_detector_{kind}.pt")
 
     print(f"training_output={save_dir}")
     return 0

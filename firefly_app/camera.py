@@ -9,6 +9,9 @@ import cv2
 import numpy as np
 
 
+WAITING_FOR_CAMERA = "Waiting for camera"
+
+
 @dataclass
 class Frame:
     sequence: int
@@ -30,7 +33,7 @@ class Camera:
         self.recording = isinstance(self.source, str) and Path(self.source).is_file()
         self.lock = threading.Lock()
         self.latest: Frame | None = None
-        self.error = "Waiting for camera"
+        self.error = WAITING_FOR_CAMERA
         self.thread = threading.Thread(target=self._run, name="capture", daemon=True)
 
     def start(self) -> None:

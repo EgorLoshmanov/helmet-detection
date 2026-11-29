@@ -142,7 +142,10 @@ python training/train.py --device mps
 python training/train.py --device 0
 ```
 
-Веса сохраняются в `models/`, а графики и метрики — в `reports/training/`.
+Веса сохраняются в `models/helmet_detector_<прогон>_{best,last}.pt`, а графики
+и метрики — в `reports/training/`. Общие `models/helmet_detector_{best,last}.pt`
+заменяются только с флагом `--publish-shared`, потому что `helmet_detector_best.pt`
+— путь по умолчанию для весов релиза из `scripts/download_model.py`.
 Веса и датасеты намеренно не хранятся в обычной истории Git.
 
 Проверенные стенды обучения:
