@@ -161,14 +161,22 @@ python training/train.py --device 0
 
 ## Готовые модели
 
-`scripts/download_model.py` загружает веса из
-[GitHub Releases](https://github.com/EgorLoshmanov/helmet-detection/releases)
-и проверяет контрольную сумму перед использованием:
+`scripts/download_model.py` загружает модели из
+[релиза v0.2.0](https://github.com/EgorLoshmanov/helmet-detection/releases/tag/v0.2.0)
+и проверяет SHA-256 перед использованием:
 
 ```bash
-python scripts/download_model.py                    # v0.2.0, текущая модель
+python scripts/download_model.py                     # PyTorch, v0.2.0
+python scripts/download_model.py --format onnx       # готовый ONNX
+python scripts/download_model.py --format rknn-fp16  # для NPU Firefly
 python scripts/download_model.py --version v0.1.0 --output models/baseline_v0.1.0.pt
 ```
+
+После клонирования для инференса не требуется скачивать датасет или заново
+конвертировать модель. ONNX и RKNN, как и веса PyTorch, исключены из обычной
+истории Git; их контрольные суммы закреплены в загрузчике. FP16 RKNN —
+технический прототип, ещё не проверенный на видео целевой камеры. INT8-модели
+не публикуются как рабочие артефакты, поскольку не прошли сравнение с ONNX.
 
 | Релиз | Датасет | Precision | Recall | mAP50 | mAP50–95 |
 |---|---|---:|---:|---:|---:|
@@ -191,7 +199,9 @@ v1 не было, поэтому выборка объективно трудн�
 
 ## Экспорт ONNX
 
-Скачайте текущую модель отдельно от baseline и выполните воспроизводимый экспорт:
+Готовый проверенный ONNX загружается командой
+`python scripts/download_model.py --format onnx`. Если нужен повторный экспорт из
+PyTorch, скачайте веса отдельно от baseline и выполните:
 
 ```bash
 python scripts/download_model.py --version v0.2.0 \
@@ -202,8 +212,8 @@ python export/validate_onnx.py
 
 Результат — `models/helmet_detector.onnx` со статическим входом
 `1×3×640×640`, opset 12 и выходом `1×6×8400`. Зависимости экспорта и проверки
-зафиксированы в `environment.yml`; сам ONNX-файл исключён из Git и передаётся
-как отдельный артефакт.
+зафиксированы в `environment.yml`; сам ONNX-файл исключён из Git и опубликован в
+релизе `v0.2.0`.
 
 Проверка сравнивает сырые выходы и детекции PyTorch/ONNX на 13 изображениях из
 локальной тестовой части v1 (каска, голова без каски, оба класса и многолюдный
@@ -214,7 +224,9 @@ python export/validate_onnx.py
 
 ## RKNN на Firefly
 
-Конвертация использует RKNN-Toolkit2 `2.3.2` для Linux ARM64 и Python 3.10.
+Проверенную FP16-модель для NPU можно получить командой
+`python scripts/download_model.py --format rknn-fp16`. Для самостоятельной
+конвертации нужны RKNN-Toolkit2 `2.3.2`, Linux ARM64 и Python 3.10.
 Проверенная команда на Mac с Docker Desktop:
 
 ```bash
@@ -224,8 +236,8 @@ docker run --rm --platform linux/arm64 -v "$PWD:/work" -w /work \
   fortniteballs-rknn:2.3.2 --mode fp16
 ```
 
-В результате появляется `models/helmet_detector_fp16.rknn` (артефакт исключён
-из Git). На Firefly он проверен через `export/infer_rknn.py` на 13 одинаковых с
+В результате появляется `models/helmet_detector_fp16.rknn`. На Firefly он
+проверен через `export/infer_rknn.py` на 13 одинаковых с
 ONNX кадрах: сопоставлены 174 из 175 детекций, медиана вызова
 `RKNNLite.inference` — 40.98 мс. Это не полный FPS системы. Отчёт:
 `reports/rknn_fp16_comparison.json`.

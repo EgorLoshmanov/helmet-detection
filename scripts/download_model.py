@@ -13,26 +13,42 @@ from pathlib import Path
 
 RELEASES_URL = "https://github.com/EgorLoshmanov/helmet-detection/releases/download"
 
-# Both releases stay reachable: comparing a new model against the previous one
-# needs the previous weights, and they are not kept in Git.
-RELEASES: dict[str, tuple[str, str]] = {
-    # version: (asset name, sha256)
-    "v0.1.0": (
-        "helmet_detector_best.pt",
-        "96c709bf5fdcdb7a3b2a5c18aa746218d3175aa58fc4c0983285ff66e4e25b58",
-    ),
-    "v0.2.0": (
-        "helmet_detector_best.pt",
-        "abc0764a859476d33757a8d2389e685d2db48bdd14bbdfbbff2f655d0c952a1b",
-    ),
+# Each format is published as a release asset, not in Git history.
+RELEASES: dict[str, dict[str, tuple[str, str]]] = {
+    # version: format: (asset name, sha256)
+    "v0.1.0": {
+        "pt": (
+            "helmet_detector_best.pt",
+            "96c709bf5fdcdb7a3b2a5c18aa746218d3175aa58fc4c0983285ff66e4e25b58",
+        ),
+    },
+    "v0.2.0": {
+        "pt": (
+            "helmet_detector_best.pt",
+            "abc0764a859476d33757a8d2389e685d2db48bdd14bbdfbbff2f655d0c952a1b",
+        ),
+        "onnx": (
+            "helmet_detector.onnx",
+            "ed17d0c71fa5f351c4e9b10e6318e84e0902c08763b82e64d659a4f5b92b04ba",
+        ),
+        "rknn-fp16": (
+            "helmet_detector_fp16.rknn",
+            "72c5fdf379d0f9dced422e27689cb4a344b12b32c84bc188f91a8ce9fa271747",
+        ),
+    },
 }
 DEFAULT_VERSION = "v0.2.0"
-DEFAULT_OUTPUT = Path("models/helmet_detector_best.pt")
+DEFAULT_OUTPUTS = {
+    "pt": Path("models/helmet_detector_best.pt"),
+    "onnx": Path("models/helmet_detector.onnx"),
+    "rknn-fp16": Path("models/helmet_detector_fp16.rknn"),
+}
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--format", choices=tuple(DEFAULT_OUTPUTS), default="pt")
+    parser.add_argument("--output", type=Path, help="Destination; defaults to models/<asset name>")
     parser.add_argument(
         "--version",
         default=DEFAULT_VERSION,
@@ -53,7 +69,7 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download(url: str, destination: Path) -> None:
+def download(url: str, destination: Path, expected_sha256: str) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix(destination.suffix + ".part")
     temporary.unlink(missing_ok=True)
@@ -74,17 +90,28 @@ def download(url: str, destination: Path) -> None:
     except (OSError, urllib.error.URLError) as exc:
         temporary.unlink(missing_ok=True)
         raise SystemExit(f"Model download failed: {exc}") from exc
+    actual = sha256_file(temporary)
+    if actual != expected_sha256:
+        temporary.unlink(missing_ok=True)
+        raise SystemExit(
+            "Downloaded model SHA-256 mismatch:\n"
+            f"  expected: {expected_sha256}\n"
+            f"  actual:   {actual}"
+        )
     os.replace(temporary, destination)
 
 
 def main() -> int:
     args = parse_args()
-    asset, expected = RELEASES[args.version]
+    if args.format not in RELEASES[args.version]:
+        raise SystemExit(f"Release {args.version} has no {args.format} model")
+    asset, expected = RELEASES[args.version][args.format]
+    output = args.output or DEFAULT_OUTPUTS[args.format]
     url = f"{RELEASES_URL}/{args.version}/{asset}"
-    if args.output.exists():
-        actual = sha256_file(args.output)
+    if output.exists():
+        actual = sha256_file(output)
         if actual == expected:
-            print(f"Model is ready: {args.output}")
+            print(f"Model is ready: {output}")
             print(f"SHA-256 verified: {actual}")
             return 0
         if not args.force:
@@ -92,22 +119,12 @@ def main() -> int:
                 f"Existing model has an unexpected SHA-256: {actual}; "
                 "rerun with --force to replace it"
             )
-        args.output.unlink()
 
-    download(url, args.output)
-    actual = sha256_file(args.output)
-    if actual != expected:
-        args.output.unlink(missing_ok=True)
-        raise SystemExit(
-            "Downloaded model SHA-256 mismatch:\n"
-            f"  expected: {expected}\n"
-            f"  actual:   {actual}"
-        )
-    print(f"Model is ready: {args.output} ({args.version})")
-    print(f"SHA-256 verified: {actual}")
+    download(url, output, expected)
+    print(f"Model is ready: {output} ({args.version}, {args.format})")
+    print(f"SHA-256 verified: {expected}")
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
