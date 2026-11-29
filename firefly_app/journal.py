@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
 import threading
 
 
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+def utc_now(*, seconds_ago: float = 0) -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)).isoformat(timespec="milliseconds")
 
 
 class Journal:
@@ -33,11 +33,12 @@ class Journal:
         self.db.commit()
 
     def start(self, kind: str, reason: str, detections: list, settings: dict,
-              jpeg: bytes | None, confirmation_seconds: float | None = None) -> int:
+              jpeg: bytes | None, confirmation_seconds: float | None = None,
+              *, started_at: str | None = None) -> int:
         with self.lock:
             cursor = self.db.execute("""INSERT INTO events
                 (kind, started_at, reason, detections, settings, confirmation_seconds)
-                VALUES (?, ?, ?, ?, ?, ?)""", (kind, utc_now(), reason,
+                VALUES (?, ?, ?, ?, ?, ?)""", (kind, started_at or utc_now(), reason,
                 json.dumps(detections), json.dumps(settings), confirmation_seconds))
             event_id = cursor.lastrowid
             try:
@@ -57,6 +58,11 @@ class Journal:
                 raise
             return event_id
 
+    def update_reason(self, event_id: int, reason: str) -> None:
+        with self.lock:
+            self.db.execute("UPDATE events SET reason=? WHERE id=?", (reason, event_id))
+            self.db.commit()
+
     def end(self, event_id: int, duration: float, reason: str) -> None:
         with self.lock:
             self.db.execute("UPDATE events SET ended_at=?,duration_seconds=?,end_reason=? WHERE id=?",
@@ -69,6 +75,8 @@ class Journal:
             return [dict(row) for row in rows]
 
     def snapshot(self, event_id: int) -> bytes | None:
+        if not 0 < event_id <= (1 << 63) - 1:
+            return None
         with self.lock:
             row = self.db.execute("SELECT snapshot FROM events WHERE id=?", (event_id,)).fetchone()
             if not row or not row["snapshot"]:

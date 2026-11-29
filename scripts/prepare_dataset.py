@@ -18,6 +18,7 @@ import sys
 import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -85,6 +86,7 @@ class Record:
     clipped_boxes: int
     group: str
     notes: list[str] = field(default_factory=list)
+    drop_reason: str | None = None
 
 
 @dataclass
@@ -194,6 +196,43 @@ def verify_png(path: Path) -> tuple[int, int, str, list[str]]:
     return width, height, digest.hexdigest(), []
 
 
+def jpeg_markers(data: bytes) -> Iterator[tuple[int, int, int]]:
+    """Yield markers with their start and end offsets, skipping segment payloads."""
+    if not data.startswith(JPEG_SIGNATURE):
+        raise ValueError("invalid JPEG signature")
+    total = len(data)
+    offset = 2
+    in_scan = saw_scan = False
+    while offset < total - 1:
+        if in_scan:
+            offset = data.find(b"\xff", offset)
+            if offset < 0 or offset == total - 1:
+                break
+        elif data[offset] != 0xFF:
+            raise ValueError("expected a JPEG marker")
+        marker = data[offset + 1]
+        if marker == 0xFF:
+            offset += 1
+            continue
+        if marker in JPEG_STANDALONE or (in_scan and marker == 0):
+            offset += 2
+            continue
+        if marker == 0xD9:
+            if saw_scan:
+                yield marker, offset, offset + 2
+            break
+        if offset + 4 > total:
+            raise ValueError("truncated JPEG segment header")
+        length = struct.unpack(">H", data[offset + 2 : offset + 4])[0]
+        end = offset + 2 + length
+        if length < 2 or end > total:
+            raise ValueError("invalid JPEG segment length")
+        in_scan = marker == 0xDA
+        saw_scan = saw_scan or in_scan
+        yield marker, offset, end
+        offset = end
+
+
 def verify_jpeg(path: Path) -> tuple[int, int, str, list[str]]:
     """Validate JPEG structure and read its dimensions.
 
@@ -202,46 +241,24 @@ def verify_jpeg(path: Path) -> tuple[int, int, str, list[str]]:
     Those are reported as notes; integrity is established by decoding instead.
     """
     data = path.read_bytes()
-    if not data.startswith(JPEG_SIGNATURE):
-        raise ValueError("invalid JPEG signature")
-    # The condition is deliberately the exact one Ultralytics uses - the final
-    # two bytes must be EOI - because anything it judges broken it rewrites in
-    # place, and output images are hardlinks back into the source archive.
-    notes: list[str] = []
-    if data[-2:] != b"\xff\xd9":
-        if b"\xff\xd9" in data:
-            notes.append("bytes present after the EOI marker")
-        else:
-            notes.append("no EOI marker")
+    markers = jpeg_markers(data)
     width = height = None
-    total = len(data)
-    offset = 2
-    while offset < total - 1:
-        if data[offset] != 0xFF:
-            raise ValueError("expected a JPEG marker")
-        marker = data[offset + 1]
-        if marker == 0xFF:
-            offset += 1
-            continue
-        if marker in JPEG_STANDALONE:
-            offset += 2
-            continue
-        if marker == 0xD9:
-            break
-        if offset + 4 > total:
-            raise ValueError("truncated JPEG segment header")
-        length = struct.unpack(">H", data[offset + 2 : offset + 4])[0]
-        if length < 2 or offset + 2 + length > total:
-            raise ValueError("invalid JPEG segment length")
+    for marker, offset, end in markers:
         if marker in JPEG_SOF_MARKERS:
-            if length < 7:
+            if end - offset < 9:
                 raise ValueError("invalid SOF segment")
             height, width = struct.unpack(">HH", data[offset + 5 : offset + 9])
         if marker == 0xDA:
             break
-        offset += 2 + length
     if not width or not height:
         raise ValueError("JPEG is missing SOF dimensions")
+    # Ultralytics rewrites images that do not end in EOI.
+    notes: list[str] = []
+    if data[-2:] != b"\xff\xd9":
+        if any(marker == 0xD9 for marker, _, _ in markers):
+            notes.append("bytes present after the EOI marker")
+        else:
+            notes.append("no EOI marker")
     return width, height, hashlib.sha256(data).hexdigest(), notes
 
 
@@ -297,9 +314,16 @@ class Deduper:
             shift += width
         return bands
 
+    @staticmethod
+    def _applies(claim: Record, record: Record) -> bool:
+        # A dropped record carries its source's annotation policy over to the
+        # copies in lower-priority sources. Inside its own source it must not
+        # displace a labelled copy that merely came later in file order.
+        return not (claim.drop_reason and claim.source == record.source)
+
     def find(self, record: Record) -> tuple[Record | None, str, int]:
         exact = self.by_sha.get(record.sha256)
-        if exact is not None:
+        if exact is not None and self._applies(exact, record):
             return exact, "exact", 0
         if not self.perceptual or record.phash is None:
             return None, "", -1
@@ -307,7 +331,7 @@ class Deduper:
         best_distance = self.max_distance + 1
         for band in self._bands(record.phash):
             for other in self.index.get(band, ()):
-                if other.phash is None:
+                if other.phash is None or not self._applies(other, record):
                     continue
                 distance = (other.phash ^ record.phash).bit_count()
                 if distance <= self.max_distance and distance < best_distance:
@@ -317,7 +341,12 @@ class Deduper:
         return None, "", -1
 
     def add(self, record: Record) -> None:
-        self.by_sha.setdefault(record.sha256, record)
+        existing = self.by_sha.get(record.sha256)
+        # A kept record supersedes a dropped record's claim on the same bytes,
+        # so later copies are reported as duplicates of what is in the dataset.
+        if existing is not None and not (existing.drop_reason and not record.drop_reason):
+            return
+        self.by_sha[record.sha256] = record
         if self.perceptual and record.phash is not None:
             for band in self._bands(record.phash):
                 self.index[band].append(record)
@@ -787,16 +816,17 @@ def collect_source(
                 ignored_only = all(
                     source.class_map.get(label) is None for label in record.raw_counts
                 )
-                reason = "ignored_only" if ignored_only else "all_boxes_invalid"
-                dropped[f"{source.name}:{reason}"] += 1
-                continue
-            if not source.keep_negatives:
-                dropped[f"{source.name}:negative"] += 1
-                continue
+                record.drop_reason = (
+                    "ignored_only" if ignored_only else "all_boxes_invalid"
+                )
+            elif not source.keep_negatives:
+                record.drop_reason = "negative"
+            if record.drop_reason:
+                dropped[f"{source.name}:{record.drop_reason}"] += 1
         try:
             if perceptual:
                 record.phash = perceptual_hash(record.image, hash_size)
-            elif record.image.suffix.lower() in JPEG_SUFFIXES:
+            elif not record.drop_reason and record.image.suffix.lower() in JPEG_SUFFIXES:
                 decode_image(record.image)
         except (OSError, ValueError) as exc:
             issues.append(
@@ -807,19 +837,25 @@ def collect_source(
                     "detail": str(exc),
                 }
             )
+            if not record.drop_reason:
+                continue
+        if record.drop_reason:
+            # The annotation policy also applies to lower-priority copies.
+            deduper.add(record)
             continue
         match, kind, distance = deduper.find(record)
         if match is not None:
-            duplicates.append(
-                {
-                    "source": source.name,
-                    "file": record.image.name,
-                    "kind": kind,
-                    "distance": distance,
-                    "kept_source": match.source,
-                    "kept_file": match.image.name,
-                }
-            )
+            duplicate = {
+                "source": source.name,
+                "file": record.image.name,
+                "kind": kind,
+                "distance": distance,
+                "kept_source": match.source,
+                "kept_file": match.image.name,
+            }
+            if match.drop_reason:
+                duplicate["kept_drop_reason"] = match.drop_reason
+            duplicates.append(duplicate)
             continue
         deduper.add(record)
         records.append(record)
@@ -987,10 +1023,17 @@ def repair_jpeg_tail(source: Path, destination: Path) -> str:
     the source stays exactly as it was downloaded.
     """
     data = source.read_bytes()
-    end = data.rfind(b"\xff\xd9")
-    repaired = data[: end + 2] if end != -1 else data + b"\xff\xd9"
+    end = next(
+        (end for marker, _, end in jpeg_markers(data) if marker == 0xD9), None
+    )
+    repaired = data[:end] if end is not None else data + b"\xff\xd9"
     destination.unlink(missing_ok=True)
-    destination.write_bytes(repaired)
+    try:
+        destination.write_bytes(repaired)
+        decode_image(destination)
+    except (OSError, ValueError):
+        destination.unlink(missing_ok=True)
+        raise
     return "repaired copy"
 
 
@@ -1173,15 +1216,16 @@ def main() -> int:
     negatives_fraction = float(balance_config.get("negatives_max_fraction", 1.0))
     groups, negatives_report = cap_negatives(groups, names, negatives_fraction)
 
-    # Compared case insensitively: Windows and macOS would let two names that
-    # differ only in case overwrite each other without a word.
+    # Labels are keyed by image stem, independent of suffix and letter case.
     collisions = Counter(
-        record.output_name.lower() for group in groups for record in group.records
+        Path(record.output_name).stem.casefold()
+        for group in groups
+        for record in group.records
     )
     clashing = sorted(name for name, count in collisions.items() if count > 1)
     if clashing:
         raise SystemExit(
-            "Output image names collide across sources; set a distinct prefix.\n"
+            "Output image stems collide; set a distinct prefix or rename the images.\n"
             + "\n".join(f"  {name}" for name in clashing[:20])
         )
 
@@ -1289,6 +1333,13 @@ def main() -> int:
             "bands": list(deduper.band_widths),
             "removed": len(duplicates),
             "removed_by_kind": dict(Counter(item["kind"] for item in duplicates)),
+            "removed_by_kept_drop_reason": dict(
+                Counter(
+                    item["kept_drop_reason"]
+                    for item in duplicates
+                    if "kept_drop_reason" in item
+                )
+            ),
             "examples": duplicates[:50],
         },
         "dropped_images": dict(sorted(dropped.items())),

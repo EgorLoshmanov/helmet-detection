@@ -1,26 +1,33 @@
 from __future__ import annotations
 
+from contextlib import contextmanager, redirect_stderr
+from datetime import datetime, timedelta, timezone
+import http.client
+import io
 import json
+import os
 from pathlib import Path
+import socket
+import stat
 import tempfile
 import threading
 import time
 import unittest
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
-from firefly_app.camera import Camera, Frame
+from firefly_app.__main__ import load_startup_config
+from firefly_app.camera import Camera, Frame, WAITING_FOR_CAMERA
 from firefly_app.config import Config, load_config, save_config
 from firefly_app.inference import FP16_SHA256, RKNNDetector
 from firefly_app.journal import Journal
-from firefly_app.monitor import Monitor, Result
+from firefly_app.monitor import MAX_EPISODE_REASONS, Monitor, Result, WAITING_FOR_INFERENCE
 from firefly_app.peripheral import Peripheral
 from firefly_app.postprocess import decode, in_roi, letterbox
 from firefly_app.safety_state import SafetyState
-from firefly_app.web import make_server
+from firefly_app.web import host_allowed, make_server
 
 
 class SafetyTests(unittest.TestCase):
@@ -58,6 +65,79 @@ class ConfigTests(unittest.TestCase):
             config = Config.from_dict({"roi": [0, 0, 1, 1], "confidence": 0.7})
             save_config(path, config)
             self.assertEqual(load_config(path), config)
+
+    def test_huge_numbers_raise_value_error(self):
+        for values in ({"confidence": 10**400}, {"roi": [0, 0, 10**400, 1]}):
+            with self.assertRaises(ValueError):
+                Config.from_dict(values)
+
+    def test_save_syncs_file_before_replace_and_directory_after(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            original, updated = Config(), Config(confidence=0.6)
+            save_config(path, original)
+            real_fsync = os.fsync
+            synced = []
+
+            def observe_sync(fd):
+                is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+                synced.append(is_directory)
+                self.assertEqual(load_config(path), updated if is_directory else original)
+                real_fsync(fd)
+
+            with patch("firefly_app.config.os.fsync", side_effect=observe_sync):
+                save_config(path, updated)
+            self.assertEqual(synced, [False, True] if hasattr(os, "O_DIRECTORY") else [False])
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_corrupt_runtime_settings_are_backed_up(self):
+        for broken in (b'{"roi":', b'{"confidence": "bad"}', b'\xff', b'[' * 2000 + b']' * 2000):
+            with self.subTest(prefix=broken[:24]), tempfile.TemporaryDirectory() as directory:
+                local = Path(directory) / "settings.json"
+                fallback = local.with_name("defaults.json")
+                local.write_bytes(broken)
+                expected = Config(confidence=0.67)
+                save_config(fallback, expected)
+                warning = io.StringIO()
+                with redirect_stderr(warning):
+                    self.assertEqual(load_startup_config(local, fallback), expected)
+                self.assertIn("Warning:", warning.getvalue())
+                self.assertIn(str(fallback), warning.getvalue())
+                self.assertFalse(local.exists())
+                backup, = local.parent.glob("settings.json.broken-*")
+                self.assertEqual(backup.read_bytes(), broken)
+
+
+class ConfigureTests(unittest.TestCase):
+    def test_slow_save_does_not_hold_the_monitor_lock_or_lose_updates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            monitor = Monitor(Config(), path / "settings.json", "0", path / "model", FP16_SHA256, path, True)
+            saving = threading.Event()
+
+            def slow_save(target, config):
+                saving.set()
+                time.sleep(0.3)  # an fsync on slow storage
+                save_config(target, config)
+
+            try:
+                with patch("firefly_app.monitor.save_config", side_effect=slow_save):
+                    writers = [threading.Thread(target=monitor.configure, args=(values,))
+                               for values in ({"confidence": 0.6}, {"alarm_on_seconds": 3})]
+                    writers[0].start()
+                    self.assertTrue(saving.wait(1))
+                    writers[1].start()
+                    # Inference and the supervisor take this lock on every pass.
+                    self.assertTrue(monitor.lock.acquire(timeout=0.05), "save held the monitor lock")
+                    monitor.lock.release()
+                    for writer in writers:
+                        writer.join(2)
+                settings = monitor.settings()
+                self.assertEqual((settings["confidence"], settings["alarm_on_seconds"]), (0.6, 3))
+                self.assertEqual(load_config(path / "settings.json").to_dict(), settings)
+                self.assertEqual(monitor.config_version, 2)
+            finally:
+                monitor.journal.close()
 
 
 class DecodeTests(unittest.TestCase):
@@ -129,38 +209,245 @@ class PeripheralTests(unittest.TestCase):
             output.close()
             self.assertEqual(path.read_text(), "0")
 
+    def test_uart_keeps_alarm_after_sound_limit(self):
+        output = Peripheral(None, None, max_sound=2)
+        output.serial = FakeSerial()
+        self.assertTrue(output.update("ALARM", 0))
+        self.assertTrue(output.update("ALARM", 0.5))  # unchanged, under 1 s: not resent
+        self.assertTrue(output.update("ALARM", 1.9))  # unchanged, but due as a heartbeat
+        self.assertFalse(output.update("ALARM", 2.5))
+        output.update("SAFE", 3)
+        self.assertEqual(output.serial.records(), [
+            ("ALARM:1", "SOUND:1", "FAULT:0"),
+            ("ALARM:1", "SOUND:1", "FAULT:0"),  # periodic heartbeat at 1.9 s
+            ("ALARM:1", "SOUND:0", "FAULT:0"),  # sound limit reached, alarm continues
+            ("ALARM:0", "SOUND:0", "FAULT:0"),
+        ])
+
+    def test_broken_led_leaves_uart_signalling_fault(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Peripheral(Path(directory), None, max_sound=2)  # a directory: writes fail
+            output.serial = FakeSerial()
+            self.assertFalse(output.update("SAFE", 0))
+            self.assertIn("LED write failed", output.error)
+            self.assertIsNone(output.led)
+            # The pass that discovers the failure already reports it.
+            self.assertEqual(output.serial.records(), [("ALARM:0", "SOUND:0", "FAULT:1")])
+            output.update("FAULT", 0.1)
+            self.assertEqual(output.serial.lines()[-1], "FAULT:1")
+            serial = output.serial
+            output.close()
+            self.assertEqual(serial.lines()[-3:], ["ALARM:0", "SOUND:0", "FAULT:1"])
+            self.assertTrue(serial.closed)
+
+    def test_led_failing_mid_run_never_sends_safe(self):
+        # Recovery from a camera FAULT is exactly when the LED is written "0".
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "brightness"
+            output = Peripheral(path, None, max_sound=2)
+            output.serial = FakeSerial()
+            output.update("FAULT", 0.0)
+            sent_before = len(output.serial.records())
+            path.unlink()
+            path.mkdir()  # the node becomes unwritable
+            for now, state in ((1.0, "SAFE"), (1.1, "ALARM"), (2.5, "SAFE")):
+                self.assertFalse(output.update(state, now))
+            self.assertIn("LED write failed", output.error)
+            after = output.serial.records()[sent_before:]
+            self.assertTrue(after)
+            self.assertTrue(all(record == ("ALARM:0", "SOUND:0", "FAULT:1") for record in after), after)
+
+    def test_broken_uart_leaves_led_blinking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "brightness"
+            output = Peripheral(path, None, max_sound=2)
+            output.serial = broken = FakeSerial(fail=True)
+            output.update("SAFE", 0)
+            self.assertIn("UART write failed", output.error)
+            self.assertIsNone(output.serial)
+            self.assertTrue(broken.closed)
+            output.update("FAULT", 1.0)
+            self.assertEqual(path.read_text(), "1")
+            output.update("FAULT", 1.5)
+            self.assertEqual(path.read_text(), "0")
+
+    def test_uart_open_failure_is_reported_not_raised(self):
+        output = Peripheral(None, "/dev/does-not-exist-firefly", max_sound=2)
+        self.assertIn("UART initialization failed", output.error)
+        self.assertIsNone(output.serial)
+
+
+class FakeSerial:
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.written = b""
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        if self.fail:
+            raise OSError("port gone")
+        self.written += data
+
+    def close(self) -> None:
+        self.closed = True
+
+    def lines(self) -> list[str]:
+        return self.written.decode("ascii").splitlines()
+
+    def records(self) -> list[tuple[str, ...]]:
+        lines = self.lines()
+        assert len(lines) % 3 == 0, lines
+        return [tuple(lines[index:index + 3]) for index in range(0, len(lines), 3)]
+
 
 class WebTests(unittest.TestCase):
-    def test_api_validation_and_snapshot_paths(self):
+    @contextmanager
+    def serve(self, config=Config(), allowed_hosts=()):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            monitor = Monitor(Config(), path / "settings.json", "0", path / "model", FP16_SHA256, path, True)
-            server = make_server(monitor, "127.0.0.1", 0)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            root = f"http://127.0.0.1:{server.server_port}"
+            monitor = Monitor(config, path / "settings.json", "0", path / "model", FP16_SHA256, path, True)
+            # The real listener whenever loopback is available, so binding, threads
+            # and socket timeouts stay covered. Sandboxes that refuse the bind drive
+            # the same production handler over a socket pair instead.
             try:
-                with urlopen(root + "/") as response:
-                    self.assertIn(b"Helmet Monitor", response.read())
-                settings = Config.from_dict({"confidence": 0.65}).to_dict()
-                request = Request(root + "/api/settings", json.dumps(settings).encode(), {"Content-Type": "application/json"})
-                with urlopen(request) as response:
-                    self.assertEqual(json.load(response)["confidence"], 0.65)
-                self.assertEqual(load_config(path / "settings.json").confidence, 0.65)
-                bad_requests = [
-                    (Request(root + "/api/settings", b'{"confidence":-1}', {"Content-Type": "application/json"}), 400),
-                    (Request(root + "/api/settings", b'{}', {"Content-Type": "application/json", "Origin": "https://elsewhere.example"}), 403),
-                    (Request(root + "/api/settings", b'{}', {"Content-Type": "text/plain"}), 415),
-                    (root + "/snapshots/../settings.json", 404),
-                    (root + "/frame.jpg", 503)]
-                for request, status in bad_requests:
-                    with self.subTest(status=status), self.assertRaises(HTTPError) as caught:
-                        urlopen(request)
-                    self.assertEqual(caught.exception.code, status)
+                server = make_server(monitor, "127.0.0.1", 0, allowed_hosts)
+            except OSError:
+                server = None
+                with patch("firefly_app.web.ThreadingHTTPServer", side_effect=lambda address, handler: handler):
+                    handler = make_server(monitor, "127.0.0.1", 0, allowed_hosts)
+            else:
+                # A short poll keeps shutdown() from waiting 0.5 s per test.
+                threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+            @contextmanager
+            def connect():
+                if server is not None:
+                    with socket.create_connection(("127.0.0.1", server.server_port), timeout=2) as client:
+                        yield client
+                    return
+                client, peer = socket.socketpair()
+                with client, peer:
+                    client.settimeout(2)
+                    thread = threading.Thread(target=handler, args=(peer, ("127.0.0.1", 0), None), daemon=True)
+                    thread.start()
+                    try:
+                        yield client
+                    finally:
+                        thread.join(2)
+
+            def call(method, route, body=None, headers=None):
+                with connect() as client:
+                    connection = http.client.HTTPConnection("127.0.0.1", timeout=2)
+                    connection.sock = client
+                    try:
+                        connection.request(method, route, body, headers or {})
+                        with connection.getresponse() as response:
+                            return response.status, response.headers, response.read()
+                    finally:
+                        connection.close()
+
+            def raw(request: bytes) -> int:
+                # For requests http.client refuses to build: no Host, two Hosts.
+                with connect() as client:
+                    client.sendall(request)
+                    response = http.client.HTTPResponse(client)
+                    try:
+                        response.begin()
+                        return response.status
+                    finally:
+                        response.close()
+
+            self.raw = raw
+            try:
+                yield call, monitor
             finally:
-                server.shutdown()
-                server.server_close()
+                if server is not None:
+                    server.shutdown()
+                    server.server_close()
                 monitor.journal.close()
+
+    def test_partial_post_preserves_current_settings(self):
+        initial = Config.from_dict({"roi": [0, 0, 1, 1], "nms_iou": 0.35})
+        with self.serve(initial) as (call, monitor):
+            for patch_body in ({"max_frame_age_seconds": 5}, {"confidence": 0.6}):
+                status, _, body = call("POST", "/api/settings", json.dumps(patch_body), {"Content-Type": "application/json"})
+                self.assertEqual(status, 200)
+                settings = Config.from_dict(json.loads(body))
+            self.assertEqual(settings, Config.from_dict(initial.to_dict() | {"confidence": 0.6, "max_frame_age_seconds": 5}))
+            self.assertEqual(load_config(monitor.config_path), settings)
+
+    def test_malformed_numbers_deep_json_and_large_snapshot_ids_return_json(self):
+        with self.serve() as (call, monitor):
+            responses = [
+                (call("POST", "/api/settings", body, {"Content-Type": "application/json"}), 400)
+                for body in (json.dumps({"confidence": 10**400}), '[' * 2000 + ']' * 2000)
+            ]
+            responses.extend((call("GET", f"/snapshots/{event_id}.jpg"), 404)
+                             for event_id in (str(1 << 63), "9" * 21, "9" * 5000))
+            for (status, headers, body), expected in responses:
+                self.assertEqual(status, expected)
+                self.assertEqual(headers.get_content_type(), "application/json")
+                self.assertIn("error", json.loads(body))
+            self.assertEqual(monitor.settings(), Config().to_dict())
+
+    def test_api_validation_and_snapshot_paths(self):
+        with self.serve() as (call, monitor):
+            status, _, body = call("GET", "/")
+            self.assertEqual(status, 200)
+            self.assertIn(b"Helmet Monitor", body)
+            settings = Config.from_dict({"confidence": 0.65}).to_dict()
+            headers = {"Content-Type": "application/json"}
+            status, _, body = call("POST", "/api/settings", json.dumps(settings), headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["confidence"], 0.65)
+            self.assertEqual(load_config(monitor.config_path).confidence, 0.65)
+            bad_requests = [
+                (("POST", "/api/settings", '{"confidence":-1}', headers), 400),
+                (("POST", "/api/settings", '{}', headers | {"Origin": "https://elsewhere.example"}), 403),
+                (("POST", "/api/settings", '{}', {"Content-Type": "text/plain"}), 415),
+                (("GET", "/snapshots/../settings.json"), 404),
+                (("GET", "/frame.jpg"), 503),
+            ]
+            for request, status in bad_requests:
+                with self.subTest(status=status):
+                    self.assertEqual(call(*request)[0], status)
+
+    def test_foreign_host_names_are_rejected(self):
+        # DNS rebinding: the browser sends the attacker's name with a matching Origin.
+        with self.serve(allowed_hosts=("firefly.local",)) as (call, _):
+            def call_host(method, route, host, body=None):
+                headers = {"Host": host, "Origin": f"http://{host}", "Content-Type": "application/json"}
+                return call(method, route, body, headers)[0]
+
+            settings = json.dumps(Config().to_dict())
+            self.assertEqual(call_host("GET", "/api/status", "attacker.example:8080"), 403)
+            self.assertEqual(call_host("POST", "/api/settings", "attacker.example:8080", settings), 403)
+            self.assertEqual(call_host("GET", "/api/status", "127.0.0.1.attacker.example"), 403)
+            for host in ("127.0.0.1:9000", "localhost:9000", "[::1]:8080", "FIREFLY.local:8080"):
+                with self.subTest(host=host):
+                    self.assertEqual(call_host("GET", "/api/status", host), 200)
+            self.assertEqual(call_host("POST", "/api/settings", "localhost:9000", settings), 200)
+
+    def test_host_header_parsing(self):
+        allowed = frozenset({"firefly.local"})
+        self.assertTrue(host_allowed(None, allowed))
+        self.assertTrue(host_allowed("192.168.1.20:8080", allowed))
+        for header in ("evil.example", "user@127.0.0.1", "127.0.0.1/x", "", "[::1", "[127.0.0.1]:8080"):
+            with self.subTest(header=header):
+                self.assertFalse(host_allowed(header, allowed))
+
+    def test_host_header_count_and_malformed_literals(self):
+        with self.serve() as (call, _):
+            self.assertEqual(call("GET", "/api/status", headers={"Host": "[127.0.0.1]:8080"})[0], 403)
+            cases = [
+                (b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: attacker.example\r\n\r\n", 400),
+                (b"GET /api/status HTTP/1.1\r\nConnection: close\r\n\r\n", 400),
+                (b"GET /api/status HTTP/1.0\r\n\r\n", 200),
+                (b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:9000\r\nConnection: close\r\n\r\n", 200),
+            ]
+            for request, status in cases:
+                with self.subTest(request=request.split(b"\r\n", 1)[1][:40]):
+                    self.assertEqual(self.raw(request), status)
 
 
 class RecordingSourceTests(unittest.TestCase):
@@ -224,6 +511,92 @@ class RecordingSourceTests(unittest.TestCase):
 
 
 class SupervisorTests(unittest.TestCase):
+    @contextmanager
+    def supervise(self, config=Config()):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            monitor = Monitor(config, path / "settings.json", "0", path / "model", FP16_SHA256, path, True)
+            monitor.threads[1].start()
+            try:
+                yield monitor
+            finally:
+                monitor.stop.set()
+                monitor.result_ready.set()
+                monitor.threads[1].join(2)
+                monitor.journal.close()
+
+    @staticmethod
+    def publish_result(monitor, sequence):
+        monitor.camera._publish(sequence, np.zeros((120, 160, 3), np.uint8))
+        frame, _ = monitor.camera.snapshot()
+        with monitor.lock:
+            monitor.result = Result(frame, time.monotonic(), monitor.config_version, [], 1)
+            monitor.worker_error = ""
+        monitor.result_ready.set()
+
+    def test_transient_startup_and_settings_waits_are_not_journaled(self):
+        with self.supervise() as monitor:
+            self.wait_state(monitor, "FAULT", WAITING_FOR_CAMERA)
+            self.publish_result(monitor, 1)
+            self.wait_state(monitor, "SAFE")
+            monitor.configure({"confidence": 0.6})
+            self.wait_state(monitor, "FAULT", WAITING_FOR_INFERENCE)
+            self.publish_result(monitor, 2)
+            self.wait_state(monitor, "SAFE")
+            self.assertEqual(monitor.journal.recent(), [])
+
+    def test_fault_episode_continues_across_reason_and_settings_changes(self):
+        with self.supervise() as monitor:
+            self.publish_result(monitor, 1)
+            self.wait_state(monitor, "SAFE")
+            monitor.camera._fail("camera disconnected")
+            initial = self.wait_state(monitor, "FAULT", "camera disconnected")
+            with monitor.lock:
+                monitor.result.completed_at -= 5
+            monitor.camera._publish(2, np.zeros((120, 160, 3), np.uint8))
+            stale = self.wait_state(monitor, "FAULT", "Inference result is stale")
+            monitor.configure({"confidence": 0.6})
+            waiting = self.wait_state(monitor, "FAULT", WAITING_FOR_INFERENCE)
+            self.assertIsNotNone(initial["event_id"])
+            self.assertEqual(initial["event_id"], stale["event_id"])
+            self.assertEqual(initial["event_id"], waiting["event_id"])
+            self.publish_result(monitor, 3)
+            self.wait_state(monitor, "SAFE")
+            event, = monitor.journal.recent()
+            self.assertEqual(event["kind"], "FAULT")
+            self.assertEqual(event["reason"], " → ".join(
+                ["camera disconnected", "Inference result is stale", WAITING_FOR_INFERENCE]))
+            self.assertIsNotNone(event["ended_at"])
+
+    def test_fault_reason_chain_is_bounded(self):
+        with self.supervise() as monitor:
+            self.publish_result(monitor, 1)
+            self.wait_state(monitor, "SAFE")
+            for index in range(MAX_EPISODE_REASONS + 3):
+                monitor.camera._fail(f"read failed #{index}")
+                self.wait_state(monitor, "FAULT", f"read failed #{index}")
+            event, = monitor.journal.recent()
+            reasons = event["reason"].split(" → ")
+            self.assertEqual(reasons, [f"read failed #{i}" for i in range(MAX_EPISODE_REASONS)] + ["…"])
+
+    def test_expired_startup_wait_is_backdated(self):
+        before_start = datetime.now(timezone.utc)
+        config = Config(max_result_age_seconds=0.3)
+        with self.supervise(config) as monitor:
+            initial = self.wait_state(monitor, "FAULT", WAITING_FOR_CAMERA)
+            first_observed = datetime.now(timezone.utc)
+            self.assertIsNone(initial["event_id"])
+            deadline = time.monotonic() + 2
+            while not monitor.journal.recent() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            event, = monitor.journal.recent()
+            started = datetime.fromisoformat(event["started_at"])
+            self.assertGreaterEqual(started, before_start - timedelta(milliseconds=1))
+            self.assertLessEqual(started, first_observed)
+            self.publish_result(monitor, 1)
+            self.wait_state(monitor, "SAFE")
+            self.assertGreaterEqual(monitor.journal.recent()[0]["duration_seconds"], config.max_result_age_seconds)
+
     def test_one_frame_cannot_confirm_and_stale_stream_faults(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -258,14 +631,63 @@ class SupervisorTests(unittest.TestCase):
                 monitor.threads[1].join(2)
                 monitor.journal.close()
 
+    def test_output_failure_is_a_lasting_fault(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            config = Config.from_dict({"roi": [0, 0, 1, 1]})
+            # A directory as the LED node: every write fails.
+            monitor = Monitor(config, path / "settings.json", "0", path / "model", FP16_SHA256, path, True, led=path)
+            frame = Frame(1, time.monotonic(), np.zeros((120, 160, 3), np.uint8))
+            with monitor.camera.lock:
+                monitor.camera.latest, monitor.camera.error = frame, ""
+            with monitor.lock:
+                monitor.result, monitor.worker_error = Result(frame, time.monotonic(), 0, [], 1), ""
+            monitor.threads[1].start()
+            try:
+                self.wait_state(monitor, "FAULT")
+                time.sleep(0.2)
+                status = monitor.snapshot()[0]
+                self.assertEqual(status["state"], "FAULT")
+                self.assertIn("LED write failed", status["reason"])
+                self.assertTrue(status["supervisor_alive"])
+            finally:
+                monitor.stop.set()
+                monitor.threads[1].join(2)
+                monitor.journal.close()
+
+    def test_supervisor_observes_results_faster_than_its_timeout(self):
+        # A 50 ms poll capped observed FPS near 19 whatever the detector did.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            monitor = Monitor(Config(), path / "settings.json", "0", path / "model", FP16_SHA256, path, True)
+            image = np.zeros((120, 160, 3), np.uint8)
+
+            def fast_source():
+                sequence = 0
+                while not monitor.stop.is_set():
+                    sequence += 1
+                    monitor.camera._publish(sequence, image, [])
+                    time.sleep(0.01)
+
+            monitor.camera.thread = threading.Thread(target=fast_source, daemon=True)
+            monitor.start()
+            try:
+                time.sleep(1.5)
+                status = monitor.snapshot()[0]
+            finally:
+                monitor.close()
+            self.assertEqual(status["state"], "SAFE")
+            self.assertGreater(status["fps"], 30, status)
+
     @staticmethod
-    def wait_state(monitor, state):
+    def wait_state(monitor, state, reason=None):
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if monitor.snapshot()[0].get("state") == state:
-                return
+            status = monitor.snapshot()[0]
+            if status.get("state") == state and (reason is None or status["reason"] == reason):
+                return status
             time.sleep(0.01)
-        raise AssertionError(f"Expected {state}, got {monitor.snapshot()[0]}")
+        raise AssertionError(f"Expected {state} {reason or ''}, got {monitor.snapshot()[0]}")
 
 
 if __name__ == "__main__":

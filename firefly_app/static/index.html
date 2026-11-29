@@ -11,7 +11,8 @@
     .badge{padding:9px 16px;border-radius:8px;background:#28354a;font-weight:700;white-space:nowrap}
     .SAFE{background:#174333;color:#8defb9}.PENDING{background:#55471e;color:#ffe28a}.ALARM,.FAULT{background:#562b34;color:#ffb3bd}
     .layout{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:20px}.card{background:#192230;border:1px solid #2b384b;border-radius:12px;padding:20px}
-    .video{position:relative;line-height:0;background:#0c1118;border-radius:8px;overflow:hidden;min-height:200px}
+    .video{position:relative;line-height:0;background:#0c1118;border-radius:8px;overflow:hidden}
+    .video:not(.has-frame){min-height:200px}.video:not(.has-frame) img,.video:not(.has-frame) canvas{display:none}
     .video img{width:100%;display:block}.video canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}
     .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0 0}.metric{background:#101925;padding:13px;border-radius:8px}
     .metric span{display:block;font-size:12px;color:#9baac0}.metric strong{display:block;font-size:22px;margin-top:5px}
@@ -62,8 +63,8 @@
   $('roiCanvas').addEventListener('pointerup',()=>{drag=null;if(draft[2]-draft[0]<0.01||draft[3]-draft[1]<0.01){draft=[...config.roi];editing=false;}drawROI();});
   $('roiCanvas').addEventListener('pointercancel',()=>{drag=null;draft=[...config.roi];editing=false;drawROI();});
   $('full').onclick=()=>{draft=[0,0,1,1];editing=true;drawROI();};
-  window.addEventListener('resize',drawROI);$('frame').onload=drawROI;
-  $('settings').onsubmit=async e=>{e.preventDefault();if(!config)return;$('save').disabled=true;try{const next={...config,roi:draft};for(const key of fields)next[key]=Number($(key).value);config=await request('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(next)});editing=false;drawROI();$('message').textContent='Настройки сохранены';}catch(error){$('message').textContent=error.message;}finally{$('save').disabled=false;}};
+  window.addEventListener('resize',drawROI);$('frame').onload=()=>{$('video').classList.add('has-frame');drawROI();};
+  $('settings').onsubmit=async e=>{e.preventDefault();if(!config)return;$('save').disabled=true;try{const next={roi:draft};for(const key of fields)next[key]=Number($(key).value);config=await request('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(next)});editing=false;drawROI();$('message').textContent='Настройки сохранены';}catch(error){$('message').textContent=error.message;}finally{$('save').disabled=false;}};
   function state(name,reason){$('state').textContent=name;$('state').className='badge '+name;$('reason').textContent=reason;}
   function number(value){return value==null?'—':Number(value).toFixed(1);}
   async function updateStatus(){try{const s=await request('/api/status');connected=true;state(s.state,s.reason||({SAFE:'Подтверждённых нарушений нет',PENDING:'Нарушение ожидает подтверждения',ALARM:'Подтверждено отсутствие каски в зоне'}[s.state]||''));$('mode').textContent=s.mode==='demo'?'ДЕМО · синтетические кадры, NPU и периферия не используются':'RKNN FP16 · NPU, ядро 0';$('fps').textContent=number(s.fps);$('inference').textContent=s.mode==='demo'?'—':number(s.inference_ms);$('latency').textContent=number(s.frame_to_result_ms);$('count').textContent=s.violations??'—';$('p95').textContent=s.latency_p95_ms==null?'':`95-й процентиль задержки: ${number(s.latency_p95_ms)} мс · последние 1000 результатов`;}catch(error){connected=false;state('FAULT','Нет связи с приложением: '+error.message);for(const id of ['fps','inference','latency','count'])$(id).textContent='—';}setTimeout(updateStatus,500);}

@@ -11,13 +11,18 @@ import time
 import cv2
 import numpy as np
 
-from .camera import Camera, Frame
+from .camera import Camera, Frame, WAITING_FOR_CAMERA
 from .config import Config, save_config
 from .inference import RKNNDetector
 from .journal import Journal, utc_now
 from .peripheral import Peripheral
 from .postprocess import in_roi
 from .safety_state import SafetyState
+
+
+WAITING_FOR_DETECTOR = "Waiting for detector"
+WAITING_FOR_INFERENCE = "Waiting for inference with current settings"
+MAX_EPISODE_REASONS = 5
 
 
 @dataclass
@@ -34,9 +39,11 @@ class Monitor:
                  expected_sha256: str, data_dir: Path, demo: bool = False,
                  led: Path | None = None, uart: str | None = None, max_sound: float = 10) -> None:
         self.lock = threading.Lock()
+        self.settings_lock = threading.Lock()
         self.config = config
         self.config_path = config_path
         self.config_version = 0
+        self.config_changed_at: float | None = None
         self.stop = threading.Event()
         self.camera = Camera(source, self.stop, demo)
         self.model = model
@@ -45,7 +52,12 @@ class Monitor:
         self.journal = Journal(data_dir)
         self.led, self.uart, self.max_sound = led, uart, max_sound
         self.result: Result | None = None
-        self.worker_error = "Waiting for detector"
+        # Set by the inference thread on every published outcome, so the
+        # supervisor wakes per result instead of sampling on a timer. Results
+        # share one slot: if two land during one supervisor pass (a JPEG
+        # encode, a journal write), only the newer one is evaluated.
+        self.result_ready = threading.Event()
+        self.worker_error = WAITING_FOR_DETECTOR
         self.jpeg: bytes | None = None
         self.status = {"state": "FAULT", "reason": "Starting", "mode": "demo" if demo else "rknn_fp16"}
         self.metrics = deque(maxlen=1000)
@@ -62,10 +74,21 @@ class Monitor:
             return self.config.to_dict()
 
     def configure(self, values: dict) -> dict:
-        config = Config.from_dict(values)
-        with self.lock:
+        if not isinstance(values, dict):
+            raise ValueError("Configuration must be an object")
+        # save_config fsyncs, which can take tens of milliseconds on eMMC. Doing it
+        # under self.lock would stall inference and the supervisor, so saves are
+        # serialised by their own lock and self.lock only guards the swap. Only
+        # configure() replaces self.config, so the merge base cannot go stale.
+        with self.settings_lock:
+            with self.lock:
+                current = self.config
+            config = Config.from_dict(current.to_dict() | values)
             save_config(self.config_path, config)
-            self.config, self.config_version = config, self.config_version + 1
+            with self.lock:
+                self.config, self.config_version = config, self.config_version + 1
+                self.config_changed_at = time.monotonic()
+        self.result_ready.set()
         return config.to_dict()
 
     def snapshot(self) -> tuple[dict, bytes | None]:
@@ -105,9 +128,11 @@ class Monitor:
                     result = Result(frame, time.monotonic(), version, detections, inference_ms)
                     with self.lock:
                         self.result, self.worker_error = result, ""
+                    self.result_ready.set()
                 except Exception as exc:
                     with self.lock:
                         self.result, self.worker_error = None, f"Inference failed: {exc}"
+                    self.result_ready.set()
                     self.stop.wait(0.2)
         except Exception as exc:
             with self.lock:
@@ -149,12 +174,14 @@ class Monitor:
         return jpeg.tobytes()
 
     def _supervise(self) -> None:
+        started = time.monotonic()
         safety = SafetyState()
         peripheral = None
-        peripheral_error = ""
         event_id = None
         event_started = 0.0
         episode_key = None
+        episode_reasons: list[str] = []
+        waiting_since = None
         observed_version = -1
         processed_sequence = -1
         processed_times = deque()
@@ -163,28 +190,30 @@ class Monitor:
         render_key = None
         jpeg = None
         try:
-            try:
-                peripheral = Peripheral(self.led, self.uart, self.max_sound)
-                peripheral.update("FAULT", time.monotonic())
-            except Exception as exc:
-                peripheral_error = f"Peripheral initialization failed: {exc}"
+            # Never raises for a broken output: it reports through peripheral.error.
+            peripheral = Peripheral(self.led, self.uart, self.max_sound)
+            peripheral.update("FAULT", time.monotonic())
             while not self.stop.is_set():
-                now = time.monotonic()
+                # Cleared before reading, so a result published during this pass
+                # wakes the next wait immediately instead of being missed.
+                self.result_ready.clear()
                 frame, camera_error = self.camera.snapshot()
                 with self.lock:
                     result, error, config, version = self.result, self.worker_error, self.config, self.config_version
+                    config_changed_at = self.config_changed_at
+                now = time.monotonic()
                 if observed_version != version:
-                    if event_id is not None:
+                    if episode_key == "ALARM":
                         self.journal.end(event_id, now - event_started, "settings changed")
-                    event_id, episode_key = None, None
+                        event_id, episode_key = None, None
                     safety.reset()
                     pending_started = None
                     observed_version = version
-                fault = peripheral_error or camera_error or error
+                fault = peripheral.error or camera_error or error
                 if not fault and (frame is None or now - frame.captured_at > config.max_frame_age_seconds):
                     fault = "Camera stopped producing fresh frames"
                 if not fault and (result is None or result.config_version != version):
-                    fault = "Waiting for inference with current settings"
+                    fault = WAITING_FOR_INFERENCE
                 if not fault and (now - result.completed_at > config.max_result_age_seconds or
                                   now - result.frame.captured_at > config.max_frame_age_seconds):
                     fault = "Inference result is stale"
@@ -204,18 +233,14 @@ class Monitor:
                     confirmation_seconds = now - pending_started if pending_started is not None else None
                 if state in {"SAFE", "FAULT"}:
                     pending_started = None
-                sound = False
-                if peripheral and not peripheral_error:
-                    try:
-                        sound = peripheral.update(state, now)
-                    except Exception as exc:
-                        peripheral_error = f"Peripheral write failed: {exc}"
-                        state = safety.update(now, False, peripheral_error, config.alarm_on_seconds, config.alarm_off_seconds)
-                        try:
-                            peripheral.close()
-                        except Exception:
-                            pass
-                        peripheral = None
+                sound = peripheral.update(state, now)
+                if peripheral.error and fault != peripheral.error:
+                    # An output failed during this pass. The broken one is already
+                    # dropped; the rest must show the FAULT, not the old state.
+                    fault = peripheral.error
+                    state = safety.update(now, False, fault, config.alarm_on_seconds, config.alarm_off_seconds)
+                    pending_started = None
+                    sound = peripheral.update(state, now)
                 if new_result:
                     processed_sequence = result.frame.sequence
                     if not fault:
@@ -235,18 +260,41 @@ class Monitor:
                 if next_render_key != render_key:
                     jpeg = self._render(result, config, state, safety.reason, fps)
                     render_key = next_render_key
-                key = (state, safety.reason if state == "FAULT" else "") if state in {"ALARM", "FAULT"} else None
+                key = state if state in {"ALARM", "FAULT"} else None
+                waiting = fault in (WAITING_FOR_CAMERA, WAITING_FOR_DETECTOR, WAITING_FOR_INFERENCE)
+                # Keep outputs in FAULT during a normal wait and defer only the journal entry.
+                if waiting and episode_key != "FAULT":
+                    if waiting_since is None:
+                        waiting_since = max(started, config_changed_at or started)
+                    if now - waiting_since < config.max_result_age_seconds:
+                        key = None
+                else:
+                    waiting_since = None
                 if key != episode_key:
                     if event_id is not None:
                         self.journal.end(event_id, now - event_started, f"state changed to {state}")
                     event_id = None
                     if key is not None:
+                        event_started = waiting_since if waiting_since is not None else now
+                        started_at = utc_now(seconds_ago=time.monotonic() - event_started) if state == "FAULT" else None
                         event_id = self.journal.start(state, safety.reason or "no_helmet inside ROI",
                             result.detections if result and state == "ALARM" else [], config.to_dict(),
-                            jpeg if state == "ALARM" else None, confirmation_seconds if state == "ALARM" else None)
-                        event_started = now
+                            jpeg if state == "ALARM" else None, confirmation_seconds if state == "ALARM" else None,
+                            started_at=started_at)
                     episode_key = key
+                    episode_reasons = [safety.reason] if key == "FAULT" else []
                     print(f"{utc_now()} state={state} {safety.reason}", flush=True)
+                elif (key == "FAULT" and event_id is not None and safety.reason
+                      and safety.reason not in episode_reasons and len(episode_reasons) <= MAX_EPISODE_REASONS):
+                    # One FAULT episode can pass through several causes (camera lost,
+                    # then a stale result). Each distinct one is logged; the list stops
+                    # growing after the ellipsis, as messages may embed changing values.
+                    episode_reasons.append(safety.reason)
+                    print(f"{utc_now()} state=FAULT {safety.reason}", flush=True)
+                    if len(episode_reasons) <= MAX_EPISODE_REASONS:
+                        self.journal.update_reason(event_id, " → ".join(episode_reasons))
+                    elif len(episode_reasons) == MAX_EPISODE_REASONS + 1:
+                        self.journal.update_reason(event_id, " → ".join(episode_reasons[:MAX_EPISODE_REASONS] + ["…"]))
                 with self.lock:
                     samples = list(self.metrics)
                     self.jpeg = jpeg
@@ -255,11 +303,17 @@ class Monitor:
                         "frame_to_result_ms": round((result.completed_at - result.frame.captured_at) * 1000, 2) if result and not fault else None,
                         "frame_age_ms": round((now - frame.captured_at) * 1000, 2) if frame else None,
                         "violations": sum(d["class_id"] == 1 and in_roi(d["box"], result.frame.image.shape[:2], config.roi) for d in result.detections) if result and not fault else 0,
-                        "sound_active": bool(sound and self.uart), "event_id": event_id,
+                        "sound_active": bool(sound and peripheral.serial), "event_id": event_id,
                         "model_sha256": None if self.demo else self.expected_sha256,
                         "latency_p95_ms": round(float(np.percentile([r["frame_to_result_ms"] for r in samples], 95)), 2) if samples else None,
                         "supervisor_alive": True}
-                self.stop.wait(0.05)
+                # The timeout keeps fault detection and the LED blink running
+                # when no results arrive at all.
+                timeout = 0.05
+                if key is None and waiting_since is not None:
+                    remaining = waiting_since + config.max_result_age_seconds - time.monotonic()
+                    timeout = min(timeout, max(0, remaining))
+                self.result_ready.wait(timeout)
         except Exception as exc:
             with self.lock:
                 self.status = {"state": "FAULT", "reason": f"Supervisor failed: {exc}",
@@ -281,6 +335,7 @@ class Monitor:
 
     def close(self) -> None:
         self.stop.set()
+        self.result_ready.set()
         for thread in self.threads:
             thread.join(timeout=4)
         self.camera.thread.join(timeout=1)
