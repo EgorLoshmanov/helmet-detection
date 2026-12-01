@@ -8,6 +8,7 @@ import re
 from urllib.parse import urlsplit
 
 
+SOCKET_TIMEOUT_SECONDS = 5
 HOST_HEADER = re.compile(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?")
 
 
@@ -52,7 +53,7 @@ def make_server(monitor, host: str, port: int, allowed_hosts: tuple[str, ...] = 
 
         def setup(self) -> None:
             super().setup()
-            self.connection.settimeout(5)
+            self.connection.settimeout(SOCKET_TIMEOUT_SECONDS)
 
         def reply(self, body: bytes, content_type: str, status: int = 200) -> None:
             self.send_response(status)
@@ -129,8 +130,25 @@ def make_server(monitor, host: str, port: int, allowed_hosts: tuple[str, ...] = 
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= 8192:
                     raise ValueError("Body must be between 1 and 8192 bytes")
-                values = json.loads(self.rfile.read(length))
-                self.json(monitor.configure(values))
+            except ValueError as exc:
+                self.json({"error": str(exc)}, 400)
+                return
+            # A slow or vanished client is not a storage failure, so read errors
+            # get their own status instead of the 500 reserved for save_config.
+            try:
+                body = self.rfile.read(length)
+            except OSError as exc:
+                self.close_connection = True
+                try:
+                    self.json({"error": f"Could not read the request body: {exc}"}, 408)
+                except OSError:
+                    pass
+                return
+            if len(body) != length:
+                self.json({"error": "Request body is shorter than Content-Length"}, 400)
+                return
+            try:
+                self.json(monitor.configure(json.loads(body)))
             except (ValueError, RecursionError) as exc:
                 self.json({"error": str(exc)}, 400)
             except OSError as exc:

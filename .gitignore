@@ -1,10 +1,10 @@
-# Файлы пользователя, не относящиеся к репозиторию.
+# Personal files that do not belong to the repository.
 /Tech Spec.pdf
 /ПРОЕКТЫ.txt
 /Семинар1.pptx
 /CLAUDE.md
 
-# Python и локальные окружения.
+# Python and local environments.
 __pycache__/
 *.py[cod]
 .venv/
@@ -17,13 +17,13 @@ env/
 .coverage
 htmlcov/
 
-# Секреты и локальная конфигурация.
+# Secrets and local configuration.
 .env
 .env.*
 !.env.example
 /docs/ssh_known_hosts
 
-# Системные файлы, IDE и кэши инструментов.
+# System files, IDEs and tool caches.
 .DS_Store
 .idea/
 .vscode/
@@ -31,25 +31,25 @@ htmlcov/
 .matplotlib/
 .cache/
 
-# Исходный и подготовленный датасет хранятся локально.
+# Raw and prepared datasets stay local.
 /dataset/source/
 /dataset/processed/
 /dataset/custom/raw/
 /dataset/custom/frames/
 
-# Веса и экспортированные модели не хранятся в обычном Git.
+# Weights and exported models are kept out of regular Git.
 *.pt
 *.pth
 *.onnx
 *.rknn
 /reports/training/**/weights/
 
-# Локальные результаты запусков и журналы.
+# Local run outputs and logs.
 runs/
 *.log
 /runtime/
 
-# Исходные видеозаписи могут быть слишком большими для Git.
+# Source videos can be too large for Git.
 *.mp4
 *.mov
 *.avi

@@ -428,6 +428,15 @@ class WebTests(unittest.TestCase):
             self.assertEqual(settings, Config.from_dict(initial.to_dict() | {"confidence": 0.6, "max_frame_age_seconds": 5}))
             self.assertEqual(load_config(monitor.config_path), settings)
 
+    def test_incomplete_body_is_not_reported_as_a_save_failure(self):
+        head = (b"POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+        with patch("firefly_app.web.SOCKET_TIMEOUT_SECONDS", 0.2), self.serve() as (call, monitor):
+            # The client sends 10 of 100 promised bytes and then waits.
+            self.assertEqual(self.raw(head + b'{"a": 1}  '), 408)
+            self.assertEqual(monitor.settings(), Config().to_dict())
+            self.assertFalse(monitor.config_path.exists())
+
     def test_malformed_numbers_deep_json_and_large_snapshot_ids_return_json(self):
         with self.serve() as (call, monitor):
             responses = [
