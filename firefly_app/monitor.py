@@ -25,6 +25,16 @@ WAITING_FOR_INFERENCE = "Waiting for inference with current settings"
 MAX_EPISODE_REASONS = 5
 
 
+def observed_fps(times) -> float:
+    """Results per second over a window of monotonic timestamps."""
+    if len(times) < 2:
+        return 0.0
+    span = times[-1] - times[0]
+    # A coarse clock (15.6 ms ticks on Windows before Python 3.13) can give two
+    # results the same timestamp; report nothing until the span is measurable.
+    return (len(times) - 1) / span if span > 0 else 0.0
+
+
 @dataclass
 class Result:
     frame: Frame
@@ -252,9 +262,7 @@ class Monitor:
                                 "state": state, "mode": "demo" if self.demo else "rknn_fp16"})
                 while processed_times and now - processed_times[0] > 2:
                     processed_times.popleft()
-                fps = (len(processed_times) - 1) / (processed_times[-1] - processed_times[0]) if len(processed_times) > 1 else 0.0
-                if state == "FAULT":
-                    fps = 0.0
+                fps = 0.0 if state == "FAULT" else observed_fps(processed_times)
                 next_render_key = (result.frame.sequence if result and state != "FAULT" else None,
                                    state, safety.reason, version)
                 if next_render_key != render_key:

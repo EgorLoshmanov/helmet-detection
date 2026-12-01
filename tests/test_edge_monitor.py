@@ -23,7 +23,7 @@ from firefly_app.camera import Camera, Frame, WAITING_FOR_CAMERA
 from firefly_app.config import Config, load_config, save_config
 from firefly_app.inference import FP16_SHA256, RKNNDetector
 from firefly_app.journal import Journal
-from firefly_app.monitor import MAX_EPISODE_REASONS, Monitor, Result, WAITING_FOR_INFERENCE
+from firefly_app.monitor import MAX_EPISODE_REASONS, Monitor, Result, WAITING_FOR_INFERENCE, observed_fps
 from firefly_app.peripheral import Peripheral
 from firefly_app.postprocess import decode, in_roi, letterbox
 from firefly_app.safety_state import SafetyState
@@ -678,6 +678,14 @@ class SupervisorTests(unittest.TestCase):
                 monitor.close()
             self.assertEqual(status["state"], "SAFE")
             self.assertGreater(status["fps"], 30, status)
+
+    def test_fps_survives_results_with_equal_timestamps(self):
+        # Coarse clocks can stamp two results alike; the supervisor must not divide by zero.
+        self.assertEqual(observed_fps([]), 0.0)
+        self.assertEqual(observed_fps([5.0]), 0.0)
+        self.assertEqual(observed_fps([5.0, 5.0]), 0.0)
+        self.assertAlmostEqual(observed_fps([5.0, 5.0, 5.5]), 4.0)
+        self.assertAlmostEqual(observed_fps([0.0, 0.1, 0.2, 0.3]), 10.0)
 
     @staticmethod
     def wait_state(monitor, state, reason=None):
