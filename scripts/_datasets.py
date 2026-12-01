@@ -7,6 +7,7 @@ import http.cookiejar
 import json
 import os
 import re
+import shutil
 import sys
 import tarfile
 import urllib.error
@@ -121,6 +122,30 @@ def google_drive_download(file_id: str, destination: Path) -> Path:
         raise SystemExit(f"Download failed: HTTP {exc.code}") from exc
     except (OSError, urllib.error.URLError) as exc:
         raise SystemExit(f"Download failed: {exc}") from exc
+
+
+def clear_for_replace(output: Path, archive: Path | None) -> None:
+    """Empty ``output`` for --force, sparing ``archive`` when it lies inside.
+
+    --keep-archive leaves the archive in ``output``, so a rerun with
+    --force --archive on that file must not delete what it is about to unpack.
+    """
+    if archive is not None and not archive.is_file():
+        raise SystemExit(f"Archive not found: {archive}")
+    keep = archive.resolve() if archive is not None else None
+    root = output.resolve()
+    if keep is not None and root in keep.parents and keep.parent != root:
+        raise SystemExit(
+            f"Archive {archive} sits in a subdirectory of {output}, which --force "
+            "empties; move it out of there first"
+        )
+    for entry in output.iterdir():
+        if entry.resolve() == keep:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
 
 
 def safe_extract(archive: Path, destination: Path) -> str:

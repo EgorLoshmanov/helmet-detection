@@ -49,13 +49,16 @@ class Journal:
                 stale = self.db.execute("SELECT id,snapshot FROM events ORDER BY id DESC LIMIT -1 OFFSET ?", (self.max_events,)).fetchall()
                 for row in stale:
                     self.db.execute("DELETE FROM events WHERE id=?", (row["id"],))
-                    if row["snapshot"]:
-                        (self.snapshots / row["snapshot"]).unlink(missing_ok=True)
                 self.db.commit()
             except Exception:
                 self.db.rollback()
                 (self.snapshots / f"{event_id}.jpg").unlink(missing_ok=True)
                 raise
+            # Only after the commit: a rollback would restore these rows, which
+            # must not come back pointing at deleted snapshots.
+            for row in stale:
+                if row["snapshot"]:
+                    (self.snapshots / row["snapshot"]).unlink(missing_ok=True)
             return event_id
 
     def update_reason(self, event_id: int, reason: str) -> None:

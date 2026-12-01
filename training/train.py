@@ -38,13 +38,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def select_device(requested: str | int | None) -> str | int:
-    normalized = str(requested or "auto").strip().lower()
-    if normalized != "auto":
+    # YAML reads `device: 0` as the integer 0, so a falsy value is not "unset".
+    normalized = "auto" if requested is None else str(requested).strip().lower()
+    if normalized not in {"", "auto"}:
         if normalized == "mps" and not torch.backends.mps.is_available():
             raise SystemExit("MPS was requested but is unavailable in this process")
-        if normalized in {"cuda", "gpu"}:
+        if normalized in {"cuda", "gpu"} or normalized.replace(",", "").isdigit():
             if not torch.cuda.is_available():
                 raise SystemExit("CUDA was requested but is unavailable in this process")
+        if normalized in {"cuda", "gpu"}:
             return 0
         return int(normalized) if normalized.isdigit() else normalized
     if torch.cuda.is_available():

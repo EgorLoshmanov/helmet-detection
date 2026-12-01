@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import http.client
 import io
@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -18,7 +19,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from firefly_app.__main__ import load_startup_config
+from firefly_app.__main__ import load_startup_config, main as startup_main
 from firefly_app.camera import Camera, Frame, WAITING_FOR_CAMERA
 from firefly_app.config import Config, load_config, save_config
 from firefly_app.inference import FP16_SHA256, RKNNDetector
@@ -107,6 +108,32 @@ class ConfigTests(unittest.TestCase):
                 backup, = local.parent.glob("settings.json.broken-*")
                 self.assertEqual(backup.read_bytes(), broken)
 
+    def test_startup_does_not_write_runtime_settings(self):
+        # A copy written at startup would outrank every later --config edit.
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / "runtime"
+            shipped = Path(directory) / "firefly.json"
+            for confidence in (0.6, 0.7):
+                save_config(shipped, Config(confidence=confidence))
+                argv = ["firefly_app", "--demo", "--config", str(shipped), "--data-dir", str(data)]
+                with patch("sys.argv", argv), \
+                        patch("firefly_app.__main__.Monitor", side_effect=RuntimeError("stop")) as monitor, \
+                        self.assertRaisesRegex(RuntimeError, "stop"):
+                    startup_main()
+                self.assertEqual(monitor.call_args.args[0], Config(confidence=confidence))
+                self.assertFalse((data / "settings.json").exists())
+
+    def test_saved_panel_settings_are_announced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "settings.json"
+            fallback = local.with_name("defaults.json")
+            save_config(local, Config(confidence=0.8))
+            save_config(fallback, Config())
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(load_startup_config(local, fallback), Config(confidence=0.8))
+            self.assertIn(f"delete {local}", output.getvalue())
+
 
 class ConfigureTests(unittest.TestCase):
     def test_slow_save_does_not_hold_the_monitor_lock_or_lose_updates(self):
@@ -191,6 +218,31 @@ class JournalTests(unittest.TestCase):
             self.assertTrue(all(row["ended_at"] for row in restarted.recent()))
             self.assertEqual(restarted.recent()[0]["end_reason"], "process interrupted")
             restarted.close()
+
+    def test_failed_commit_keeps_pruned_snapshots(self):
+        class FailingCommit:
+            def __init__(self, db):
+                self.db = db
+
+            def __getattr__(self, name):
+                return getattr(self.db, name)
+
+            def commit(self):
+                raise sqlite3.OperationalError("database or disk is full")
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory), max_events=1)
+            try:
+                first = journal.start("ALARM", "ROI", [], {}, b"first")
+                journal.db = FailingCommit(journal.db)
+                with self.assertRaisesRegex(sqlite3.OperationalError, "disk is full"):
+                    journal.start("ALARM", "ROI", [], {}, b"second")
+                journal.db = journal.db.db
+                # The rollback keeps the old row, so its snapshot must still open.
+                self.assertEqual([row["id"] for row in journal.recent()], [first])
+                self.assertEqual(journal.snapshot(first), b"first")
+            finally:
+                journal.close()
 
 
 class PeripheralTests(unittest.TestCase):

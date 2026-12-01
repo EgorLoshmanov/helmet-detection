@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _datasets import (  # noqa: E402
+    clear_for_replace,
     download,
     find_voc_root,
     human,
@@ -130,7 +130,7 @@ def main() -> int:
             print(f"SHEL5K is ready: {output}")
             print("Rerun with --force to replace it.")
             return 0
-        shutil.rmtree(output)
+        clear_for_replace(output, args.archive)
 
     output.mkdir(parents=True, exist_ok=True)
     downloaded = False
