@@ -8,6 +8,7 @@ import hashlib
 import json
 import statistics
 import time
+from collections import Counter
 from pathlib import Path
 
 import cv2
@@ -57,6 +58,12 @@ def main() -> int:
     args = parse_args()
     if args.repeats < 1 or args.warmup < 0:
         raise SystemExit("--repeats must be positive and --warmup nonnegative")
+    # compare_rknn.py finds each image by file name in one directory, and every
+    # output is named after its image, so a repeated name would mix two images.
+    names = Counter(path.name.casefold() for path in args.images)
+    repeated = sorted(name for name, count in names.items() if count > 1)
+    if repeated:
+        raise SystemExit(f"Image file names must be unique: {', '.join(repeated)}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     runtime = RKNNLite()
     try:
@@ -87,7 +94,8 @@ def main() -> int:
                 if not outputs:
                     raise RuntimeError(f"NPU returned no outputs for {path}")
             arrays = {f"output_{index}": np.asarray(value) for index, value in enumerate(outputs)}
-            output_path = args.output_dir / f"{path.stem}.npz"
+            # The full name keeps a.png and a.jpg apart.
+            output_path = args.output_dir / f"{path.name}.npz"
             np.savez_compressed(output_path, **arrays)
             record = {
                 "image": path.name,

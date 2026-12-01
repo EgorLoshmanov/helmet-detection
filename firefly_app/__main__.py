@@ -7,7 +7,7 @@ import signal
 import sys
 import threading
 
-from .config import Config, load_config, save_config
+from .config import Config, load_config
 from .inference import FP16_SHA256
 from .monitor import Monitor
 from .web import make_server
@@ -15,7 +15,7 @@ from .web import make_server
 
 def load_startup_config(local: Path, fallback: Path) -> Config:
     try:
-        return load_config(local)
+        config = load_config(local)
     except FileNotFoundError:
         pass
     except (OSError, ValueError, RecursionError) as exc:
@@ -24,6 +24,10 @@ def load_startup_config(local: Path, fallback: Path) -> Config:
         print(f"Warning: could not load {local}: {exc}. Moving it to {backup} and using {fallback}.",
               file=sys.stderr)
         local.replace(backup)
+    else:
+        print(f"Using settings saved from the panel: {local}. They take priority over {fallback}; "
+              f"delete {local} to start from {fallback} again.", flush=True)
+        return config
     return load_config(fallback)
 
 
@@ -50,10 +54,10 @@ def main() -> int:
         parser.error("--max-sound-seconds must be between 1 and 60")
     if len(args.expected_sha256) != 64 or any(c not in "0123456789abcdef" for c in args.expected_sha256):
         parser.error("--expected-sha256 must be 64 lowercase hex characters")
-    # Browser changes persist locally, leaving the checked-in example untouched.
+    # Only a save from the panel creates this file. Writing it at startup would
+    # freeze the first --config forever, since the saved copy takes priority.
     local_config = args.data_dir / "settings.json"
     config = load_startup_config(local_config, args.config)
-    save_config(local_config, config)
     monitor = Monitor(config, local_config, args.source, args.model, args.expected_sha256,
                       args.data_dir, args.demo, args.led, args.uart, args.max_sound_seconds)
     try:

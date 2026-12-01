@@ -55,7 +55,7 @@ class PrepareDatasetTests(unittest.TestCase):
         )
         return Path(source["images"]) / filename
 
-    def assemble(self, *sources, perceptual=False):
+    def assemble(self, *sources, perceptual=False, overwrite=False):
         config = self.root / "sources.yaml"
         config.write_text(
             json.dumps(
@@ -74,7 +74,7 @@ class PrepareDatasetTests(unittest.TestCase):
             "--dataset-yaml", str(self.root / "dataset.yaml"),
             "--reports-dir", str(self.root / "reports"),
             "--preview-count", "0",
-        ]
+        ] + (["--overwrite"] if overwrite else [])
         with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(prepare_dataset.main(), 0)
         return json.loads(
@@ -152,6 +152,69 @@ class PrepareDatasetTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, r"Output image stems collide.*\n  x"):
             self.assemble(low, high)
         self.assertFalse((self.root / "output").exists())
+
+    def test_voc_labels_follow_the_annotation_name_not_filename(self):
+        source = self.source("only", priority=0)
+        Image.new("L", (24, 16), 0).save(self.annotation(source, "a.png", xmax=8))
+        Image.new("L", (24, 16), 255).save(self.annotation(source, "b.png", xmax=20))
+        # A copy-paste slip in a.xml names b's image.
+        xml = Path(source["annotations"]) / "a.xml"
+        xml.write_text(
+            xml.read_text(encoding="utf-8").replace("<filename>a.png", "<filename>b.png"),
+            encoding="utf-8",
+        )
+
+        report = self.assemble(source)
+        self.assertEqual(report["images_total"], 2)
+        self.assertEqual(report["dedup"]["removed"], 0)
+        self.assertEqual(report["issues_by_kind"], {"filename_mismatch": 1})
+        widths = {
+            path.stem: float(path.read_text(encoding="utf-8").split()[3])
+            for path in (self.root / "output" / "labels").rglob("*.txt")
+        }
+        # a.xml's box is 7 px wide and b.xml's 19 px, on 24 px wide images.
+        self.assertAlmostEqual(widths["a"], 7 / 24, places=6)
+        self.assertAlmostEqual(widths["b"], 19 / 24, places=6)
+
+    def output_files(self):
+        output = self.root / "output"
+        return sorted(str(path.relative_to(output)) for path in output.rglob("*") if path.is_file())
+
+    def test_failed_overwrite_keeps_the_previous_output(self):
+        high = self.source("high", priority=10)
+        low = self.source("low", priority=0)
+        Image.new("L", (24, 16)).save(self.annotation(high, "a.png"))
+        self.assemble(high)
+        before = self.output_files()
+        Image.new("L", (24, 16), 255).save(self.annotation(low, "A.jpg"))
+
+        with self.assertRaisesRegex(SystemExit, "Output image stems collide"):
+            self.assemble(low, high, overwrite=True)
+        self.assertEqual(self.output_files(), before)
+        self.assertEqual([path.name for path in self.root.glob(".output*")], [])
+
+    def test_overwrite_replaces_the_previous_output(self):
+        source = self.source("only", priority=0)
+        Image.new("L", (24, 16)).save(self.annotation(source, "a.png"))
+        self.assemble(source)
+        (Path(source["images"]) / "a.png").unlink()
+        Image.new("L", (24, 16), 255).save(self.annotation(source, "b.png"))
+        (Path(source["annotations"]) / "a.xml").unlink()
+
+        self.assemble(source, overwrite=True)
+        self.assertEqual({Path(name).name for name in self.output_files()}, {"b.png", "b.txt"})
+        self.assertEqual([path.name for path in self.root.glob(".output*")], [])
+
+    def test_overwrite_refuses_a_directory_it_did_not_generate(self):
+        source = self.source("only", priority=0)
+        Image.new("L", (24, 16)).save(self.annotation(source, "a.png"))
+        archive = self.root / "output" / "VOC2028.zip"
+        archive.parent.mkdir()
+        archive.write_bytes(b"raw data")
+
+        with self.assertRaisesRegex(SystemExit, r"Refusing to overwrite .*VOC2028\.zip"):
+            self.assemble(source, overwrite=True)
+        self.assertEqual(archive.read_bytes(), b"raw data")
 
     @staticmethod
     def jpeg(size, progressive=False):
